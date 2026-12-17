@@ -26,6 +26,7 @@ fn request() -> VerificationRequest {
             ],
         },
         event: WriteEvent {
+            action_id: None,
             tool: "update_record".into(),
             input: json!({"target":{"id":"r1"},"fields":{"name":"Ada"}}),
             response: None,
@@ -34,6 +35,7 @@ fn request() -> VerificationRequest {
         policy: CostPolicy::default(),
         task_type: None,
         confidence: None,
+        prediction: None,
     }
 }
 
@@ -183,4 +185,55 @@ fn cli_final_hook_requires_host_signed_report() {
         serde_json::from_slice::<serde_json::Value>(&final_output.stdout).unwrap()["disposition"],
         "done"
     );
+}
+
+#[test]
+fn cli_pre_tool_prediction_binds_post_tool_action() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    fn invoke(command: &str, input: &serde_json::Value) -> std::process::Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-proof-of-done"));
+        child
+            .arg(command)
+            .env("AGENT_PROOF_KEY", "test-key")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = child.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    let expected = json!({"target":{"id":"r1"},"fields":{"name":"Ada"}});
+    let prediction_output = invoke(
+        "pre-tool",
+        &json!({
+            "action_id":"action-1",
+            "tool":"update_record",
+            "expected_input":expected,
+            "task_type":"record-update",
+            "confidence":0.8
+        }),
+    );
+    assert!(prediction_output.status.success());
+    let prediction: SignedPrediction = serde_json::from_slice(&prediction_output.stdout).unwrap();
+
+    let mut post_request = request();
+    post_request.event.action_id = Some("action-1".into());
+    post_request.prediction = Some(prediction.clone());
+    post_request.policy.require_prediction = true;
+    post_request.observations = vec![ReadObservation::Value(expected)];
+    let post_output = invoke("post-tool", &serde_json::to_value(post_request).unwrap());
+    assert!(post_output.status.success());
+    let report: VerificationReport = serde_json::from_slice(&post_output.stdout).unwrap();
+    assert_eq!(report.status, VerificationStatus::Confirmed);
+    assert_eq!(report.prediction_id, Some(prediction.prediction_id));
+    assert!(report.proof.is_some());
 }

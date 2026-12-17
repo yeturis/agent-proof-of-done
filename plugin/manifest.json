@@ -7,6 +7,11 @@
   "runtime": "binary",
   "binary": "agent-proof-of-done",
   "hooks": {
+    "preTool": {
+      "command": ["agent-proof-of-done", "pre-tool"],
+      "input": "json-stdin",
+      "output": "json-stdout"
+    },
     "postTool": {
       "command": ["agent-proof-of-done", "post-tool"],
       "input": "json-stdin",

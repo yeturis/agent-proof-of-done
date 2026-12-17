@@ -3,7 +3,7 @@
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 pub mod mcp;
@@ -286,6 +286,8 @@ pub struct CostPolicy {
     pub allowed_risks: Vec<String>,
     #[serde(default)]
     pub risk_limits: BTreeMap<String, RiskLimit>,
+    #[serde(default)]
+    pub require_prediction: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -313,12 +315,15 @@ impl Default for CostPolicy {
             max_reads: None,
             allowed_risks: Vec::new(),
             risk_limits: BTreeMap::new(),
+            require_prediction: false,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WriteEvent {
+    #[serde(default)]
+    pub action_id: Option<String>,
     pub tool: String,
     pub input: Value,
     #[serde(default)]
@@ -353,6 +358,33 @@ pub struct VerificationRequest {
     pub task_type: Option<String>,
     #[serde(default)]
     pub confidence: Option<f64>,
+    #[serde(default)]
+    pub prediction: Option<SignedPrediction>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PredictionRequest {
+    pub action_id: String,
+    pub tool: String,
+    pub expected_input: Value,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SignedPrediction {
+    pub prediction_id: String,
+    pub action_id: String,
+    pub tool: String,
+    pub expected_input: Value,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -370,7 +402,28 @@ pub struct ItemResult {
     pub target: Value,
     pub status: VerificationStatus,
     pub mismatched_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_differences: Vec<FieldDifference>,
     pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FieldDifference {
+    pub target: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub expected: Value,
+    pub observed: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CorrectionSignal {
+    pub prediction_id: String,
+    pub action_id: String,
+    pub status: VerificationStatus,
+    pub details: Vec<FieldDifference>,
+    pub requires_correction: bool,
+    pub auto_corrected: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -393,6 +446,10 @@ pub struct VerificationReport {
     pub escalation: Option<EscalationLabel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prediction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<CorrectionSignal>,
     pub reason: String,
 }
 
@@ -415,6 +472,53 @@ pub trait IndependentVerifier {
     fn verify(&self, expected: &Value, observed: &Value) -> Vec<ItemResult>;
 }
 
+pub fn capture_prediction(
+    request: &PredictionRequest,
+    key: &str,
+) -> Result<SignedPrediction, VerifyError> {
+    validate_prediction_request(request)?;
+    validate_key(key)?;
+    let mut prediction = SignedPrediction {
+        prediction_id: String::new(),
+        action_id: request.action_id.clone(),
+        tool: request.tool.clone(),
+        expected_input: request.expected_input.clone(),
+        task_type: request.task_type.clone(),
+        confidence: request.confidence,
+        proof: None,
+    };
+    prediction.prediction_id = prediction_id(&prediction)?;
+    sign_prediction(&mut prediction, key)?;
+    Ok(prediction)
+}
+
+pub fn verify_prediction(prediction: &SignedPrediction, key: &str) -> Result<(), VerifyError> {
+    validate_key(key)?;
+    validate_prediction_request(&PredictionRequest {
+        action_id: prediction.action_id.clone(),
+        tool: prediction.tool.clone(),
+        expected_input: prediction.expected_input.clone(),
+        task_type: prediction.task_type.clone(),
+        confidence: prediction.confidence,
+    })?;
+    if prediction.prediction_id != prediction_id(prediction)? {
+        return Err(VerifyError::Policy(
+            "prediction_id does not match prediction content".into(),
+        ));
+    }
+    let Some(expected) = &prediction.proof else {
+        return Err(VerifyError::Policy("prediction has no signature".into()));
+    };
+    let mut copy = prediction.clone();
+    sign_prediction(&mut copy, key)?;
+    if copy.proof.as_ref() != Some(expected) {
+        return Err(VerifyError::Policy(
+            "prediction signature does not match".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReadRequest {
     pub tool: String,
@@ -428,6 +532,65 @@ pub trait ReadExecutor {
 }
 
 pub fn verify_with<V: IndependentVerifier, R: ReadExecutor>(
+    verifier: &V,
+    reader: &mut R,
+    request: &VerificationRequest,
+) -> Result<VerificationReport, VerifyError> {
+    if request.prediction.is_some() {
+        return Err(VerifyError::Policy(
+            "signed predictions require verify_with_prediction".into(),
+        ));
+    }
+    if request.policy.require_prediction {
+        return Err(VerifyError::Policy(
+            "policy requires a signed pre-tool prediction".into(),
+        ));
+    }
+    verify_unbound_with(verifier, reader, request)
+}
+
+pub fn verify_with_prediction<V: IndependentVerifier, R: ReadExecutor>(
+    verifier: &V,
+    reader: &mut R,
+    request: &VerificationRequest,
+    key: &str,
+) -> Result<VerificationReport, VerifyError> {
+    let Some(prediction) = request.prediction.as_ref() else {
+        return if request.policy.require_prediction {
+            Err(VerifyError::Policy(
+                "policy requires a signed pre-tool prediction".into(),
+            ))
+        } else {
+            verify_unbound_with(verifier, reader, request)
+        };
+    };
+    verify_prediction(prediction, key)?;
+    if request.event.action_id.as_deref() != Some(prediction.action_id.as_str()) {
+        return Err(VerifyError::Policy(
+            "post-tool action_id does not match prediction".into(),
+        ));
+    }
+    if request.event.tool != prediction.tool {
+        return Err(VerifyError::Policy(
+            "post-tool tool does not match prediction".into(),
+        ));
+    }
+    if request.event.input != prediction.expected_input {
+        return Err(VerifyError::Policy(
+            "post-tool input does not exactly match predicted input".into(),
+        ));
+    }
+
+    let mut bound_request = request.clone();
+    bound_request.task_type = prediction.task_type.clone();
+    bound_request.confidence = prediction.confidence;
+    let mut report = verify_unbound_with(verifier, reader, &bound_request)?;
+    report.prediction_id = Some(prediction.prediction_id.clone());
+    report.correction = correction_signal(prediction, &report);
+    Ok(report)
+}
+
+fn verify_unbound_with<V: IndependentVerifier, R: ReadExecutor>(
     verifier: &V,
     reader: &mut R,
     request: &VerificationRequest,
@@ -584,12 +747,18 @@ pub fn verify_with<V: IndependentVerifier, R: ReadExecutor>(
             "the read failed; the write was not retried",
         ),
     };
-    Ok(unverified_report(
+    let items = if status == VerificationStatus::Absent {
+        verifier.verify(&request.event.input, &serde_json::json!({"items": []}))
+    } else {
+        Vec::new()
+    };
+    Ok(complete_report(
         request,
         pairing,
         attempts,
         retry_delays_ms,
         status,
+        items,
         reason,
     ))
 }
@@ -617,6 +786,7 @@ impl IndependentVerifier for ExactVerifier {
                         target: Value::Null,
                         status: VerificationStatus::Unconfirmed,
                         mismatched_fields: Vec::new(),
+                        field_differences: Vec::new(),
                         message: "expected item has no exact target".into(),
                     };
                 };
@@ -625,9 +795,15 @@ impl IndependentVerifier for ExactVerifier {
                     .find(|item| item.get("target") == Some(&expected_target));
                 let Some(observed_item) = found else {
                     return ItemResult {
-                        target: expected_target,
+                        target: expected_target.clone(),
                         status: VerificationStatus::Absent,
                         mismatched_fields: Vec::new(),
+                        field_differences: vec![FieldDifference {
+                            target: expected_target.clone(),
+                            field: None,
+                            expected: expected_item.clone(),
+                            observed: Value::Null,
+                        }],
                         message: "expected target was not present in the read result".into(),
                     };
                 };
@@ -641,6 +817,7 @@ impl IndependentVerifier for ExactVerifier {
                         target: expected_target,
                         status: VerificationStatus::Unconfirmed,
                         mismatched_fields: Vec::new(),
+                        field_differences: Vec::new(),
                         message:
                             "no expected fields were supplied; full effect cannot be confirmed"
                                 .into(),
@@ -652,17 +829,26 @@ impl IndependentVerifier for ExactVerifier {
                     .cloned()
                     .unwrap_or_default();
                 let mut mismatched_fields = Vec::new();
+                let mut field_differences = Vec::new();
                 for (field, value) in expected_fields {
                     if observed_fields.get(&field) != Some(&value) {
-                        mismatched_fields.push(field);
+                        mismatched_fields.push(field.clone());
+                        field_differences.push(FieldDifference {
+                            target: expected_target.clone(),
+                            field: Some(field.clone()),
+                            expected: value,
+                            observed: observed_fields.get(&field).cloned().unwrap_or(Value::Null),
+                        });
                     }
                 }
                 mismatched_fields.sort();
+                field_differences.sort_by(|left, right| left.field.cmp(&right.field));
                 if mismatched_fields.is_empty() {
                     ItemResult {
                         target: expected_target,
                         status: VerificationStatus::Confirmed,
                         mismatched_fields,
+                        field_differences,
                         message: "target and all expected fields match".into(),
                     }
                 } else {
@@ -670,6 +856,7 @@ impl IndependentVerifier for ExactVerifier {
                         target: expected_target,
                         status: VerificationStatus::Mismatch,
                         mismatched_fields,
+                        field_differences,
                         message: "one or more expected fields differ".into(),
                     }
                 }
@@ -761,6 +948,8 @@ fn complete_report(
         items,
         escalation: escalation(request, status),
         proof: None,
+        prediction_id: None,
+        correction: None,
         reason: reason.into(),
     }
 }
@@ -859,9 +1048,7 @@ pub fn final_report(items: &[(String, VerificationReport)]) -> FinalReport {
 }
 
 pub fn sign_report(report: &mut VerificationReport, key: &str) -> Result<(), VerifyError> {
-    if key.trim().is_empty() {
-        return Err(VerifyError::Policy("proof key cannot be empty".into()));
-    }
+    validate_key(key)?;
     report.proof = None;
     let bytes =
         serde_json::to_vec(report).map_err(|error| VerifyError::Policy(error.to_string()))?;
@@ -892,6 +1079,125 @@ pub fn verify_report(report: &VerificationReport, key: &str) -> Result<(), Verif
         ));
     }
     Ok(())
+}
+
+fn validate_key(key: &str) -> Result<(), VerifyError> {
+    if key.trim().is_empty() {
+        return Err(VerifyError::Policy("proof key cannot be empty".into()));
+    }
+    Ok(())
+}
+
+fn validate_prediction_request(request: &PredictionRequest) -> Result<(), VerifyError> {
+    if request.action_id.trim().is_empty() {
+        return Err(VerifyError::Policy("action_id cannot be empty".into()));
+    }
+    if request.tool.trim().is_empty() {
+        return Err(VerifyError::Policy("tool cannot be empty".into()));
+    }
+    if request
+        .task_type
+        .as_ref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(VerifyError::Policy("task_type cannot be empty".into()));
+    }
+    if request
+        .confidence
+        .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+    {
+        return Err(VerifyError::Policy(
+            "confidence must be between zero and one".into(),
+        ));
+    }
+    let items = expected_items(&request.expected_input);
+    if items.is_empty() {
+        return Err(VerifyError::Policy(
+            "predicted input requires at least one item".into(),
+        ));
+    }
+    for item in items {
+        if item.get("target").is_none() {
+            return Err(VerifyError::Policy(
+                "predicted input item requires an exact target".into(),
+            ));
+        }
+        if item
+            .get("fields")
+            .and_then(Value::as_object)
+            .is_none_or(|fields| fields.is_empty())
+        {
+            return Err(VerifyError::Policy(
+                "predicted input item requires at least one expected field".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn prediction_id(prediction: &SignedPrediction) -> Result<String, VerifyError> {
+    let mut canonical = prediction.clone();
+    canonical.prediction_id.clear();
+    canonical.proof = None;
+    let bytes =
+        serde_json::to_vec(&canonical).map_err(|error| VerifyError::Policy(error.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn sign_prediction(prediction: &mut SignedPrediction, key: &str) -> Result<(), VerifyError> {
+    validate_key(key)?;
+    prediction.proof = None;
+    let bytes =
+        serde_json::to_vec(prediction).map_err(|error| VerifyError::Policy(error.to_string()))?;
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes())
+        .map_err(|error| VerifyError::Policy(error.to_string()))?;
+    mac.update(&bytes);
+    prediction.proof = Some(
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    );
+    Ok(())
+}
+
+fn correction_signal(
+    prediction: &SignedPrediction,
+    report: &VerificationReport,
+) -> Option<CorrectionSignal> {
+    if !matches!(
+        report.status,
+        VerificationStatus::Mismatch | VerificationStatus::Absent
+    ) {
+        return None;
+    }
+    let mut details: Vec<_> = report
+        .items
+        .iter()
+        .flat_map(|item| item.field_differences.clone())
+        .collect();
+    if details.is_empty() {
+        details = expected_items(&prediction.expected_input)
+            .into_iter()
+            .filter_map(|item| {
+                Some(FieldDifference {
+                    target: item.get("target")?.clone(),
+                    field: None,
+                    expected: item.clone(),
+                    observed: Value::Null,
+                })
+            })
+            .collect();
+    }
+    Some(CorrectionSignal {
+        prediction_id: prediction.prediction_id.clone(),
+        action_id: prediction.action_id.clone(),
+        status: report.status,
+        details,
+        requires_correction: true,
+        auto_corrected: false,
+    })
 }
 
 pub fn final_report_verified(
@@ -969,6 +1275,7 @@ mod tests {
         VerificationRequest {
             catalog: catalog(),
             event: WriteEvent {
+                action_id: None,
                 tool: "update_record".into(),
                 input: json!({"target":{"id":"r1"},"fields":{"name":"Ada"}}),
                 response: None,
@@ -977,7 +1284,30 @@ mod tests {
             policy: CostPolicy::default(),
             task_type: None,
             confidence: None,
+            prediction: None,
         }
+    }
+
+    fn prediction_request() -> PredictionRequest {
+        PredictionRequest {
+            action_id: "action-1".into(),
+            tool: "update_record".into(),
+            expected_input: json!({"target":{"id":"r1"},"fields":{"name":"Ada"}}),
+            task_type: Some("record-update".into()),
+            confidence: Some(0.8),
+        }
+    }
+
+    struct NoRead;
+
+    impl ReadExecutor for NoRead {
+        type Error = ReadError;
+
+        fn read(&mut self, _request: &ReadRequest) -> Result<Value, ReadError> {
+            panic!("independent read ran before prediction binding succeeded");
+        }
+
+        fn pause(&mut self, _delay_ms: u64) {}
     }
 
     #[test]
@@ -1175,5 +1505,107 @@ mod tests {
         assert!(!label.correct);
         assert_eq!(label.task_type, "record-update");
         assert_eq!(label.confidence, 0.8);
+    }
+
+    #[test]
+    fn signed_prediction_binds_pre_and_post_action() {
+        let key = "host-only-key";
+        let prediction = capture_prediction(&prediction_request(), key).unwrap();
+        let mut req = request();
+        req.event.action_id = Some(prediction.action_id.clone());
+        req.prediction = Some(prediction.clone());
+        let mut reader = SequenceReader::new(vec![ReadObservation::Value(req.event.input.clone())]);
+        let report = verify_with_prediction(&ExactVerifier, &mut reader, &req, key).unwrap();
+        assert_eq!(report.status, VerificationStatus::Confirmed);
+        assert_eq!(report.prediction_id, Some(prediction.prediction_id));
+        assert!(report.correction.is_none());
+    }
+
+    #[test]
+    fn tampered_prediction_is_rejected_before_read() {
+        let key = "host-only-key";
+        let mut prediction = capture_prediction(&prediction_request(), key).unwrap();
+        prediction.proof = Some("00".into());
+        let mut req = request();
+        req.event.action_id = Some(prediction.action_id.clone());
+        req.prediction = Some(prediction);
+        let error = verify_with_prediction(&ExactVerifier, &mut NoRead, &req, key).unwrap_err();
+        assert!(error.to_string().contains("signature does not match"));
+    }
+
+    #[test]
+    fn changed_post_action_is_rejected_before_read() {
+        let key = "host-only-key";
+        let prediction = capture_prediction(&prediction_request(), key).unwrap();
+        let mut req = request();
+        req.event.action_id = Some("different-action".into());
+        req.prediction = Some(prediction);
+        let error = verify_with_prediction(&ExactVerifier, &mut NoRead, &req, key).unwrap_err();
+        assert!(error.to_string().contains("action_id does not match"));
+    }
+
+    #[test]
+    fn changed_post_input_is_rejected_before_read() {
+        let key = "host-only-key";
+        let prediction = capture_prediction(&prediction_request(), key).unwrap();
+        let mut req = request();
+        req.event.action_id = Some(prediction.action_id.clone());
+        req.event.input["fields"]["name"] = json!("Grace");
+        req.prediction = Some(prediction);
+        let error = verify_with_prediction(&ExactVerifier, &mut NoRead, &req, key).unwrap_err();
+        assert!(error.to_string().contains("input does not exactly match"));
+    }
+
+    #[test]
+    fn required_prediction_cannot_be_skipped() {
+        let mut req = request();
+        req.policy.require_prediction = true;
+        let error = verify_with_prediction(&ExactVerifier, &mut NoRead, &req, "key").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires a signed pre-tool prediction"));
+    }
+
+    #[test]
+    fn mismatch_emits_non_correcting_expected_observed_signal() {
+        let key = "host-only-key";
+        let prediction = capture_prediction(&prediction_request(), key).unwrap();
+        let mut req = request();
+        req.event.action_id = Some(prediction.action_id.clone());
+        req.prediction = Some(prediction);
+        let mut reader = SequenceReader::new(vec![ReadObservation::Value(json!({
+            "target":{"id":"r1"},"fields":{"name":"Grace"}
+        }))]);
+        let report = verify_with_prediction(&ExactVerifier, &mut reader, &req, key).unwrap();
+        assert_eq!(report.status, VerificationStatus::Mismatch);
+        let correction = report.correction.unwrap();
+        assert!(correction.requires_correction);
+        assert!(!correction.auto_corrected);
+        assert_eq!(correction.details[0].field.as_deref(), Some("name"));
+        assert_eq!(correction.details[0].expected, json!("Ada"));
+        assert_eq!(correction.details[0].observed, json!("Grace"));
+    }
+
+    #[test]
+    fn conclusive_absence_emits_target_correction_detail() {
+        let key = "host-only-key";
+        let prediction = capture_prediction(&prediction_request(), key).unwrap();
+        let mut req = request();
+        req.event.action_id = Some(prediction.action_id.clone());
+        req.prediction = Some(prediction);
+        let mut reader = SequenceReader::new(vec![ReadObservation::Error {
+            error: ReadError::NotFound,
+        }]);
+        let report = verify_with_prediction(&ExactVerifier, &mut reader, &req, key).unwrap();
+        assert_eq!(report.status, VerificationStatus::Absent);
+        let correction = report.correction.unwrap();
+        assert_eq!(correction.details.len(), 1);
+        assert_eq!(correction.details[0].field, None);
+        assert_eq!(
+            correction.details[0].expected,
+            json!({"target":{"id":"r1"},"fields":{"name":"Ada"}})
+        );
+        assert_eq!(correction.details[0].observed, Value::Null);
+        assert!(!correction.auto_corrected);
     }
 }
