@@ -1,0 +1,22 @@
+{
+  "name": "agent-proof-of-done",
+  "version": "0.1.0",
+  "displayName": "Agent proof of done",
+  "description": "Conservative independent proof for agent tool effects.",
+  "license": "MIT",
+  "runtime": "binary",
+  "binary": "agent-proof-of-done",
+  "hooks": {
+    "postTool": {
+      "command": ["agent-proof-of-done", "post-tool"],
+      "input": "json-stdin",
+      "output": "json-stdout"
+    },
+    "final": {
+      "command": ["agent-proof-of-done", "final-hook"],
+      "input": "json-stdin",
+      "output": "json-stdout"
+    }
+  },
+  "network": false
+}

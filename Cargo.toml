@@ -1,0 +1,23 @@
+[package]
+name = "agent-proof-of-done"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Agent Proof of Done: independent verification for agent tool effects"
+repository = "https://github.com/yeturis/agent-proof-of-done"
+readme = "README.md"
+keywords = ["agents", "verification", "tools"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+hmac = "0.12"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+sha2 = "0.10"
+
+[dev-dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
