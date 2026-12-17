@@ -80,6 +80,31 @@ fn duplicate_names_cannot_hide_a_failure() {
 }
 
 #[test]
+fn signed_prediction_receipts_cannot_be_replayed() {
+    let mut report = confirmed();
+    report.prediction_id = Some("prediction-1".into());
+    sign_report(&mut report, "key").unwrap();
+    let error = final_report_verified(
+        &[("first".into(), report.clone()), ("second".into(), report)],
+        "key",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("replayed"));
+}
+
+#[test]
+fn duplicate_mcp_tools_are_rejected() {
+    let error = ToolCatalog::from_mcp(&json!({
+        "tools": [
+            {"name":"get_record","annotations":{"readOnlyHint":true}},
+            {"name":"get_record","annotations":{"readOnlyHint":true}}
+        ]
+    }))
+    .unwrap_err();
+    assert!(error.contains("duplicate"));
+}
+
+#[test]
 fn cli_read_error_json_retries_instead_of_becoming_an_observation() {
     let observation: ReadObservation = serde_json::from_value(json!({"error":"timeout"})).unwrap();
     assert!(matches!(

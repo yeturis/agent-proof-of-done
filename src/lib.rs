@@ -45,11 +45,18 @@ impl ToolCatalog {
             .and_then(Value::as_array)
             .ok_or("MCP tools/list missing tools")?;
         let mut definitions = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
         for tool in tools {
             let name = tool
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or("MCP tool missing name")?;
+            if name.trim().is_empty() {
+                return Err("MCP tool name cannot be empty".into());
+            }
+            if !names.insert(name) {
+                return Err(format!("MCP tools/list contains duplicate tool {name:?}"));
+            }
             let annotations = tool.get("annotations").and_then(Value::as_object);
             let read_hint = annotations
                 .and_then(|value| value.get("readOnlyHint"))
@@ -576,8 +583,10 @@ pub fn verify_prediction(prediction: &SignedPrediction, key: &str) -> Result<(),
         return Err(VerifyError::Policy("prediction has no signature".into()));
     };
     let mut copy = prediction.clone();
-    sign_prediction(&mut copy, key)?;
-    if copy.proof.as_ref() != Some(expected) {
+    copy.proof = None;
+    let bytes =
+        serde_json::to_vec(&copy).map_err(|error| VerifyError::Policy(error.to_string()))?;
+    if !signature_matches(&bytes, key, expected)? {
         return Err(VerifyError::Policy(
             "prediction signature does not match".into(),
         ));
@@ -1327,8 +1336,10 @@ pub fn verify_report(report: &VerificationReport, key: &str) -> Result<(), Verif
         ));
     };
     let mut copy = report.clone();
-    sign_report(&mut copy, key)?;
-    if copy.proof.as_ref() != Some(expected) {
+    copy.proof = None;
+    let bytes =
+        serde_json::to_vec(&copy).map_err(|error| VerifyError::Policy(error.to_string()))?;
+    if !signature_matches(&bytes, key, expected)? {
         return Err(VerifyError::Policy(
             "report proof signature does not match".into(),
         ));
@@ -1341,6 +1352,24 @@ fn validate_key(key: &str) -> Result<(), VerifyError> {
         return Err(VerifyError::Policy("proof key cannot be empty".into()));
     }
     Ok(())
+}
+
+fn signature_matches(payload: &[u8], key: &str, encoded: &str) -> Result<bool, VerifyError> {
+    validate_key(key)?;
+    if encoded.len() != 64 || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let bytes = (0..32)
+        .map(|index| {
+            let offset = index * 2;
+            u8::from_str_radix(&encoded[offset..offset + 2], 16)
+                .expect("validated hexadecimal signature")
+        })
+        .collect::<Vec<_>>();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes())
+        .map_err(|error| VerifyError::Policy(error.to_string()))?;
+    mac.update(payload);
+    Ok(mac.verify_slice(&bytes).is_ok())
 }
 
 fn validate_prediction_request(request: &PredictionRequest) -> Result<(), VerifyError> {
@@ -1459,9 +1488,17 @@ pub fn final_report_verified(
     items: &[(String, VerificationReport)],
     key: &str,
 ) -> Result<FinalReport, VerifyError> {
+    let mut prediction_ids = std::collections::BTreeSet::new();
     for (name, report) in items {
         verify_report(report, key)
             .map_err(|error| VerifyError::Policy(format!("{name}: {error}")))?;
+        if let Some(prediction_id) = &report.prediction_id {
+            if !prediction_ids.insert(prediction_id) {
+                return Err(VerifyError::Policy(format!(
+                    "prediction receipt replayed in {name}: {prediction_id}"
+                )));
+            }
+        }
     }
     Ok(final_report(items))
 }

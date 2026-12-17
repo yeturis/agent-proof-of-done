@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct McpReader {
@@ -68,10 +68,15 @@ impl McpReader {
         self.id += 1;
         let id = self.id;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        let started = Instant::now();
         loop {
+            let remaining = self.timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err("MCP read timed out".into());
+            }
             let line = self
                 .output
-                .recv_timeout(self.timeout)
+                .recv_timeout(remaining)
                 .map_err(|error| match error {
                     mpsc::RecvTimeoutError::Timeout => "MCP read timed out".to_owned(),
                     mpsc::RecvTimeoutError::Disconnected => "MCP stdout closed".to_owned(),

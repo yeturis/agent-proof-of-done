@@ -83,7 +83,7 @@ The prediction is checked before readback. A changed action, tool, input, predic
 {"reports":[{"name":"record update","report":{"status":"confirmed","visible":true,"pairing":{"write":"update_record","read":"get_record","confidence":"declared","ambiguity":null},"read_attempts":1,"retry_delays_ms":[],"write_retried":false,"items":[{"target":{"id":"r1"},"status":"confirmed","mismatched_fields":[],"message":"target and all expected fields match"}],"proof":"<signature emitted by post-tool>","reason":"every item matched the exact target and expected fields"}}]}
 ```
 
-The manifest at `plugin/manifest.json` declares pre-tool, post-tool, and final hooks. Empty or non-confirmed final input is `blocked`, never `done`. Duplicate report names and unsigned or tampered reports are rejected. The SDK exposes `capture_prediction`, `verify_prediction`, `verify_with_prediction`, `sign_report`, `verify_report`, and `final_report_verified`.
+The manifest at `plugin/manifest.json` declares pre-tool, post-tool, and final hooks. Empty or non-confirmed final input is `blocked`, never `done`. Duplicate report names, replayed prediction receipts in one final batch, and unsigned or tampered reports are rejected. MCP discovery also rejects duplicate tool names instead of resolving one arbitrarily. The SDK exposes `capture_prediction`, `verify_prediction`, `verify_with_prediction`, `sign_report`, `verify_report`, and `final_report_verified`.
 
 ## SDK integration
 
@@ -96,7 +96,7 @@ When a prediction is present, signed `task_type` and `confidence` values drive e
 - The CLI consumes read observations; it does not call arbitrary external tools. Host integration must implement `ReadExecutor` and schedule reads.
 - A signed prediction proves what was expected before the tool call, not that the tool received those bytes. The host must bind the pre-tool and post-tool calls to the same `action_id` and actual argument object.
 - HMAC signatures require host custody of `AGENT_PROOF_KEY`. If the agent can read or replace the key, the binding provides no security.
-- Prediction IDs are deterministic for their signed payload. The stateless CLI does not prevent replay; a host that needs one-use actions must track consumed prediction IDs.
+- Prediction IDs are deterministic for their signed payload. A verified final batch rejects reuse of one prediction receipt, but the stateless CLI cannot detect replay across separate batches; a host that needs one-use actions must track consumed prediction IDs.
 - The SDK's `McpReader` is a generic stdio adapter. Schema-derived target or batch wrappers are passed as arguments; unconstrained declared reads retain the legacy direct object or `targets` mapping. Servers requiring semantic argument renaming need an explicit host adapter.
 - Automatic pairing is conservative name/schema matching, not a universal inverse claim. A declared inverse remains the strongest pairing contract, and a read can still observe only what that tool exposes.
 - A matching read proves only what that tool observes. Eventual consistency, authorization, retention, redaction, and side effects outside the read result remain outside the verdict.
