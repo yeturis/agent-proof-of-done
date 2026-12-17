@@ -121,6 +121,9 @@ impl ToolCatalog {
         let Some(tool) = self.tool(write) else {
             return Pairing::unknown(write);
         };
+        if !matches!(tool.kind, ToolKind::Write | ToolKind::Send) {
+            return Pairing::unknown(write);
+        }
         if let Some(inverse) = &tool.inverse {
             return match self.tool(inverse) {
                 Some(read) if read.kind == ToolKind::Read => Pairing {
@@ -138,6 +141,9 @@ impl ToolCatalog {
                     )),
                 },
             };
+        }
+        if tool.kind == ToolKind::Send {
+            return Pairing::unknown(write);
         }
 
         let scored: Vec<_> = self
@@ -196,19 +202,13 @@ fn name_words(name: &str, candidates: &[&str]) -> bool {
         .any(|word| candidates.contains(&word.as_str()))
 }
 
-fn schema_keys(schema: &Value) -> Vec<String> {
-    let Some(properties) = schema.get("properties") else {
-        return Vec::new();
-    };
-    let Some(object) = properties.as_object() else {
-        return Vec::new();
-    };
-    object.keys().cloned().collect()
-}
-
 fn heuristic_score(write: &ToolDefinition, read: &ToolDefinition) -> usize {
-    const WRITE_VERBS: &[&str] = &["create", "update", "set", "write", "edit", "delete", "send"];
-    const READ_VERBS: &[&str] = &["get", "read", "fetch", "find", "lookup", "list", "query"];
+    const WRITE_VERBS: &[&str] = &[
+        "create", "update", "set", "write", "edit", "delete", "remove", "patch", "put", "send",
+    ];
+    const READ_VERBS: &[&str] = &[
+        "get", "read", "fetch", "find", "lookup", "list", "query", "search", "inspect",
+    ];
     let write_words = words(&write.name);
     let read_words = words(&read.name);
     if write_words.is_empty() || read_words.is_empty() {
@@ -222,9 +222,14 @@ fn heuristic_score(write: &ToolDefinition, read: &ToolDefinition) -> usize {
         .iter()
         .filter(|word| !READ_VERBS.contains(&word.as_str()))
         .collect();
-    if !write_target
-        .iter()
-        .any(|word| read_target.iter().any(|other| other == word))
+    if write_target.len() != read_target.len()
+        || !write_target
+            .iter()
+            .any(|word| read_target.iter().any(|other| other == word))
+        || !write_target
+            .iter()
+            .all(|word| read_target.iter().any(|other| other == word))
+        || !schemas_compatible_for_target(&write.input_schema, &read.input_schema)
     {
         return 0;
     }
@@ -236,14 +241,75 @@ fn heuristic_score(write: &ToolDefinition, read: &ToolDefinition) -> usize {
         .filter(|word| read_target.iter().any(|other| *other == **word))
         .count();
     let score = matching * 10 + usize::from(has_read_verb);
-    let write_schema = schema_keys(&write.input_schema);
-    let read_schema = schema_keys(&read.input_schema);
-    let shared_schema = read_schema
-        .into_iter()
-        .chain(schema_keys(&read.output_schema))
-        .filter(|key| write_schema.contains(key))
-        .count();
+    let shared_schema = matching_target_keys(&write.input_schema, &read.input_schema);
     score + shared_schema
+}
+
+fn target_schema(schema: &Value) -> Option<&Value> {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return schema.is_object().then_some(schema);
+    };
+    properties
+        .get("target")
+        .or_else(|| {
+            properties
+                .get("targets")
+                .and_then(|schema| schema.get("items"))
+        })
+        .or(Some(schema))
+}
+
+fn schemas_compatible_for_target(write_schema: &Value, read_schema: &Value) -> bool {
+    let Some(write_target) = target_schema(write_schema) else {
+        return false;
+    };
+    let Some(read_target) = target_schema(read_schema) else {
+        return false;
+    };
+    let write_properties = write_target.get("properties").and_then(Value::as_object);
+    let read_properties = read_target.get("properties").and_then(Value::as_object);
+    match (write_properties, read_properties) {
+        (Some(left), Some(right)) => left.keys().any(|key| {
+            right.get(key).is_some_and(|right_schema| {
+                schemas_accept_same_type(left.get(key).expect("key came from map"), right_schema)
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn matching_target_keys(write_schema: &Value, read_schema: &Value) -> usize {
+    let Some(write_target) = target_schema(write_schema) else {
+        return 0;
+    };
+    let Some(read_target) = target_schema(read_schema) else {
+        return 0;
+    };
+    let Some(write_properties) = write_target.get("properties").and_then(Value::as_object) else {
+        return 0;
+    };
+    let Some(read_properties) = read_target.get("properties").and_then(Value::as_object) else {
+        return 0;
+    };
+    write_properties
+        .iter()
+        .filter(|(key, schema)| {
+            read_properties
+                .get(*key)
+                .is_some_and(|read_schema| schemas_accept_same_type(schema, read_schema))
+        })
+        .count()
+}
+
+fn schemas_accept_same_type(left: &Value, right: &Value) -> bool {
+    match (
+        left.get("type").and_then(Value::as_str),
+        right.get("type").and_then(Value::as_str),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -658,16 +724,6 @@ fn verify_unbound_with<V: IndependentVerifier, R: ReadExecutor>(
             "the selected read tool is absent",
         ));
     };
-    if !read_definition.observable {
-        return Ok(unverified_report(
-            request,
-            pairing,
-            0,
-            retry_delays_ms,
-            VerificationStatus::Unconfirmed,
-            "the inverse cannot observe the external effect",
-        ));
-    }
     if request
         .catalog
         .tool(&request.event.tool)
@@ -679,7 +735,17 @@ fn verify_unbound_with<V: IndependentVerifier, R: ReadExecutor>(
             0,
             retry_delays_ms,
             VerificationStatus::Unconfirmed,
-            "external send delivery is not explicitly observable",
+            "send observability was not explicitly declared",
+        ));
+    }
+    if !read_definition.observable {
+        return Ok(unverified_report(
+            request,
+            pairing,
+            0,
+            retry_delays_ms,
+            VerificationStatus::Unconfirmed,
+            "the inverse cannot observe the external effect",
         ));
     }
     if !risk_allowed(&request.event.tool, &request.catalog, &request.policy) {
@@ -693,7 +759,23 @@ fn verify_unbound_with<V: IndependentVerifier, R: ReadExecutor>(
         ));
     }
 
-    let read_target = target_from_write(&request.event.input);
+    let read_target = match target_for_read(
+        &request.event.input,
+        &read_definition.input_schema,
+        pairing.confidence,
+    ) {
+        Ok(target) => target,
+        Err(reason) => {
+            return Ok(unverified_report(
+                request,
+                pairing,
+                0,
+                retry_delays_ms,
+                VerificationStatus::Unknown,
+                &reason,
+            ));
+        }
+    };
     let read_request = ReadRequest {
         tool: read_tool.to_owned(),
         target: read_target,
@@ -879,20 +961,193 @@ fn observed_items(value: &Value) -> Vec<&Value> {
         .map_or_else(|| vec![value], |items| items.iter().collect())
 }
 
-fn target_from_write(input: &Value) -> Value {
+fn target_for_read(
+    input: &Value,
+    read_schema: &Value,
+    confidence: MatchConfidence,
+) -> Result<Value, String> {
     if let Some(items) = input.get("items") {
-        let targets = items
+        let items = items
             .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("target").cloned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        return Value::Array(targets);
+            .ok_or_else(|| "batch input items must be an array".to_owned())?;
+        if items.is_empty() {
+            return Err("batch input requires at least one item".into());
+        }
+        let mut targets = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            targets.push(
+                item.get("target")
+                    .cloned()
+                    .ok_or_else(|| format!("batch item {index} has no exact target"))?,
+            );
+        }
+        return map_batch_targets_to_schema(&targets, read_schema, confidence);
     }
-    input.get("target").cloned().unwrap_or(Value::Null)
+    let target = input
+        .get("target")
+        .cloned()
+        .ok_or_else(|| "write input has no exact target".to_owned())?;
+    map_target_to_schema(&target, read_schema, confidence)
+}
+
+fn map_batch_targets_to_schema(
+    targets: &[Value],
+    schema: &Value,
+    confidence: MatchConfidence,
+) -> Result<Value, String> {
+    let values = targets
+        .iter()
+        .map(|target| map_target_value(target, schema, confidence))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(arguments) = read_targets_argument(&values, schema) {
+        return Ok(arguments);
+    }
+    if confidence == MatchConfidence::Heuristic || schema_is_constrained(schema) {
+        return Err(
+            "the selected read inverse cannot map the batch targets to its input schema".into(),
+        );
+    }
+    Ok(Value::Array(values))
+}
+
+fn map_target_to_schema(
+    target: &Value,
+    schema: &Value,
+    confidence: MatchConfidence,
+) -> Result<Value, String> {
+    if let Some(arguments) = read_target_argument(target, schema) {
+        return Ok(arguments);
+    }
+    if confidence == MatchConfidence::Heuristic || schema_is_constrained(schema) {
+        return Err("the selected read inverse cannot map the target to its input schema".into());
+    }
+    Ok(target.clone())
+}
+
+fn map_target_value(
+    target: &Value,
+    schema: &Value,
+    confidence: MatchConfidence,
+) -> Result<Value, String> {
+    if let Some(target) = read_target_schema(schema)
+        .and_then(|target_schema| map_object_to_schema(target, target_schema))
+    {
+        return Ok(target);
+    }
+    if confidence == MatchConfidence::Heuristic || schema_is_constrained(schema) {
+        Err("batch target is incompatible with the selected read schema".into())
+    } else {
+        Ok(target.clone())
+    }
+}
+
+fn read_target_argument(target: &Value, schema: &Value) -> Option<Value> {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        if let Some(target_schema) = properties.get("target") {
+            let mapped = map_object_to_schema(target, target_schema)?;
+            return Some(serde_json::json!({"target":mapped}));
+        }
+    }
+    let mapped = map_object_to_schema(target, schema)?;
+    Some(mapped)
+}
+
+fn read_targets_argument(targets: &[Value], schema: &Value) -> Option<Value> {
+    let properties = schema.get("properties")?.as_object()?;
+    let item_schema = properties
+        .get("targets")
+        .and_then(|targets| targets.get("items"))?;
+    if targets
+        .iter()
+        .any(|target| !schema_accepts(target, item_schema))
+    {
+        return None;
+    }
+    Some(serde_json::json!({"targets":targets}))
+}
+
+fn read_target_schema(schema: &Value) -> Option<&Value> {
+    let properties = schema.get("properties").and_then(Value::as_object)?;
+    properties.get("target").or_else(|| {
+        properties
+            .get("targets")
+            .and_then(|targets| targets.get("items"))
+    })
+}
+
+fn schema_is_constrained(schema: &Value) -> bool {
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| !properties.is_empty())
+        || schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|required| !required.is_empty())
+}
+
+fn map_object_to_schema(target: &Value, schema: &Value) -> Option<Value> {
+    if schema.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Some(target.clone());
+    }
+    let target = target.as_object()?;
+    let properties = schema.get("properties")?.as_object()?;
+    let mut mapped = serde_json::Map::new();
+    for key in properties.keys() {
+        if let Some(value) = target.get(key) {
+            mapped.insert(key.clone(), value.clone());
+        }
+    }
+    if mapped.is_empty() {
+        return None;
+    }
+    let mapped = Value::Object(mapped);
+    schema_accepts(&mapped, schema).then_some(mapped)
+}
+
+fn schema_accepts(value: &Value, schema: &Value) -> bool {
+    if let Some(expected_type) = schema.get("type").and_then(Value::as_str) {
+        let matches_type = match expected_type {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => true,
+        };
+        if !matches_type {
+            return false;
+        }
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        if required
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|key| !object.contains_key(key))
+        {
+            return false;
+        }
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        for (key, value) in object {
+            if let Some(property_schema) = properties.get(key) {
+                if !schema_accepts(value, property_schema) {
+                    return false;
+                }
+            } else if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn aggregate_status(items: &[ItemResult]) -> VerificationStatus {
@@ -1214,6 +1469,7 @@ pub fn final_report_verified(
 pub struct SequenceReader {
     observations: std::collections::VecDeque<ReadObservation>,
     pub pauses: Vec<u64>,
+    pub requests: Vec<ReadRequest>,
 }
 
 impl SequenceReader {
@@ -1221,6 +1477,7 @@ impl SequenceReader {
         Self {
             observations: observations.into(),
             pauses: Vec::new(),
+            requests: Vec::new(),
         }
     }
 }
@@ -1228,7 +1485,8 @@ impl SequenceReader {
 impl ReadExecutor for SequenceReader {
     type Error = ReadError;
 
-    fn read(&mut self, _request: &ReadRequest) -> Result<Value, ReadError> {
+    fn read(&mut self, request: &ReadRequest) -> Result<Value, ReadError> {
+        self.requests.push(request.clone());
         match self.observations.pop_front() {
             Some(ReadObservation::Value(value)) => Ok(value),
             Some(ReadObservation::Error { error }) => Err(error),
@@ -1321,6 +1579,29 @@ mod tests {
     }
 
     #[test]
+    fn declared_read_maps_target_to_schema_arguments() {
+        let mut req = request();
+        req.catalog.tools[1].input_schema = json!({
+            "type":"object",
+            "properties":{
+                "target":{
+                    "type":"object",
+                    "properties":{"id":{"type":"string"}},
+                    "required":["id"],
+                    "additionalProperties":false
+                }
+            },
+            "required":["target"],
+            "additionalProperties":false
+        });
+        req.event.input["target"]["tenant"] = json!("north");
+        let mut reader = SequenceReader::new(vec![ReadObservation::Value(req.event.input.clone())]);
+        let report = verify_with(&ExactVerifier, &mut reader, &req).unwrap();
+        assert_eq!(report.status, VerificationStatus::Confirmed);
+        assert_eq!(reader.requests[0].target, json!({"target":{"id":"r1"}}));
+    }
+
+    #[test]
     fn partial_batch_reports_each_item() {
         let mut req = request();
         req.event.input = json!({"items":[
@@ -1338,6 +1619,44 @@ mod tests {
     }
 
     #[test]
+    fn partial_batch_readback_reports_missing_item_as_absent() {
+        let mut req = request();
+        req.event.input = json!({"items":[
+            {"target":{"id":"a"},"fields":{"name":"A"}},
+            {"target":{"id":"b"},"fields":{"name":"B"}}
+        ]});
+        let mut reader = SequenceReader::new(vec![ReadObservation::Value(json!({"items":[
+            {"target":{"id":"a"},"fields":{"name":"A"}}
+        ]}))]);
+        let report = verify_with(&ExactVerifier, &mut reader, &req).unwrap();
+        assert_eq!(report.status, VerificationStatus::Absent);
+        assert_eq!(report.items.len(), 2);
+        assert_eq!(report.items[0].status, VerificationStatus::Confirmed);
+        assert_eq!(report.items[1].status, VerificationStatus::Absent);
+    }
+
+    #[test]
+    fn heuristic_target_value_mismatch_does_not_call_read() {
+        let mut req = request();
+        req.catalog.tools[0].inverse = None;
+        req.catalog.tools[0].input_schema = json!({
+            "type":"object",
+            "properties":{"target":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}
+        });
+        req.catalog.tools[1].input_schema = json!({
+            "type":"object",
+            "properties":{"id":{"type":"string"}},
+            "required":["id"]
+        });
+        req.event.input = json!({"target":{"record_id":"r1"},"fields":{"name":"Ada"}});
+        let mut reader = SequenceReader::new(vec![]);
+        let report = verify_with(&ExactVerifier, &mut reader, &req).unwrap();
+        assert_eq!(report.status, VerificationStatus::Unknown);
+        assert_eq!(report.read_attempts, 0);
+        assert!(report.reason.contains("cannot map the target"));
+    }
+
+    #[test]
     fn heuristic_inverse_ambiguity_is_visible() {
         let mut req = request();
         req.catalog.tools[0].inverse = None;
@@ -1346,10 +1665,13 @@ mod tests {
             kind: ToolKind::Read,
             observable: true,
             inverse: None,
-            input_schema: json!({}),
+            input_schema: json!({"properties":{"id":{"type":"string"}}}),
             output_schema: json!({}),
             risk: "low".into(),
         });
+        req.catalog.tools[0].input_schema =
+            json!({"properties":{"target":{"properties":{"id":{"type":"string"}}}}});
+        req.catalog.tools[1].input_schema = json!({"properties":{"id":{"type":"string"}}});
         assert_eq!(
             req.catalog.pair("update_record").confidence,
             MatchConfidence::Ambiguous
@@ -1366,14 +1688,77 @@ mod tests {
             kind: ToolKind::Read,
             observable: true,
             inverse: None,
-            input_schema: json!({"properties":{"target":{}}}),
+            input_schema: json!({"properties":{"id":{"type":"string"}}}),
             output_schema: json!({"properties":{"target":{}}}),
             risk: "low".into(),
         });
-        req.catalog.tools[0].input_schema = json!({"properties":{"target":{}}});
+        req.catalog.tools[0].input_schema =
+            json!({"properties":{"target":{"properties":{"id":{"type":"string"}}}}});
         let pairing = req.catalog.pair("update_record");
         assert_eq!(pairing.confidence, MatchConfidence::Heuristic);
         assert_eq!(pairing.read.as_deref(), Some("fetch_record"));
+    }
+
+    #[test]
+    fn wrong_semantic_inverse_falls_back_to_unknown() {
+        let mut req = request();
+        req.catalog.tools[0].inverse = None;
+        req.catalog.tools[1].name = "get_profile".into();
+        req.event.tool = "update_record".into();
+        let mut reader = SequenceReader::new(vec![]);
+        let report = verify_with(&ExactVerifier, &mut reader, &req).unwrap();
+        assert_eq!(report.status, VerificationStatus::Unknown);
+        assert_eq!(report.pairing.confidence, MatchConfidence::None);
+        assert_eq!(report.read_attempts, 0);
+    }
+
+    #[test]
+    fn heuristic_target_schema_mismatch_refuses_pairing() {
+        let mut req = request();
+        req.catalog.tools[0].inverse = None;
+        req.catalog.tools[0].input_schema = json!({
+            "type":"object",
+            "properties":{"target":{"type":"object","properties":{"record_id":{"type":"string"}}}}
+        });
+        req.catalog.tools[1].input_schema = json!({
+            "type":"object",
+            "properties":{"id":{"type":"string"}}
+        });
+        let pairing = req.catalog.pair("update_record");
+        assert_eq!(pairing.confidence, MatchConfidence::None);
+        assert!(pairing.read.is_none());
+    }
+
+    #[test]
+    fn missing_target_schema_falls_back_to_unknown() {
+        let mut req = request();
+        req.catalog.tools[0].inverse = None;
+        let mut reader = SequenceReader::new(vec![]);
+        let report = verify_with(&ExactVerifier, &mut reader, &req).unwrap();
+        assert_eq!(report.pairing.confidence, MatchConfidence::None);
+        assert_eq!(report.status, VerificationStatus::Unknown);
+        assert_eq!(report.read_attempts, 0);
+    }
+
+    #[test]
+    fn send_needs_declared_inverse_and_explicit_observability() {
+        let mut req = request();
+        req.catalog.tools[0].kind = ToolKind::Send;
+        req.catalog.tools[0].name = "send_email".into();
+        req.catalog.tools[0].inverse = None;
+        req.event.tool = "send_email".into();
+        assert_eq!(
+            req.catalog.pair("send_email").confidence,
+            MatchConfidence::None
+        );
+
+        req.catalog.tools[0].inverse = Some("get_record".into());
+        req.catalog.tools[0].observable = false;
+        let mut reader = SequenceReader::new(vec![]);
+        let report = verify_with(&ExactVerifier, &mut reader, &req).unwrap();
+        assert_eq!(report.status, VerificationStatus::Unconfirmed);
+        assert_eq!(report.read_attempts, 0);
+        assert!(report.reason.contains("explicitly declared"));
     }
 
     #[test]
@@ -1437,15 +1822,16 @@ mod tests {
     }
 
     #[test]
-    fn absent_write_target_remains_unconfirmed() {
+    fn absent_write_target_falls_back_to_unknown_without_reading() {
         let mut req = request();
         req.event.input = json!({"fields":{"name":"Ada"}});
         let mut reader = SequenceReader::new(vec![ReadObservation::Value(json!({
             "target":{"id":"r1"},"fields":{"name":"Ada"}
         }))]);
         let report = verify_with(&ExactVerifier, &mut reader, &req).unwrap();
-        assert_eq!(report.status, VerificationStatus::Unconfirmed);
-        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.status, VerificationStatus::Unknown);
+        assert!(report.items.is_empty());
+        assert_eq!(report.read_attempts, 0);
     }
 
     #[test]

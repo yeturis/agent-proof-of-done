@@ -4,7 +4,9 @@ An offline Rust SDK and JSON CLI that independently verifies tool effects before
 
 ## Behavior
 
-- Declared inverse tools are preferred. Heuristic name and schema matching is marked `heuristic`; tied candidates are `ambiguous`.
+- Declared inverse tools are preferred. Automatic write/read pairing requires the same non-verb resource name and a schema-compatible target shape; tied candidates are `ambiguous` and are never used.
+- Automatic pairing does not infer send inverses. A send requires a declared read inverse and `observable: true` on the write definition; MCP discovery requires `x-observable: true`.
+- Read requests map the exact target, or every batch target, into the read tool's input schema. Missing or incompatible targets fall back to `unknown` without reading.
 - `discover` converts MCP `tools/list` output into a catalog from names, schemas, and annotations. The Rust `McpReader` can call discovered reads over stdio without per-tool code.
 - An `IndependentVerifier` checks exact targets, expected fields, and every batch item. Agents do not supply the verdict.
 - `pre-tool` captures and signs the exact predicted action with the host key. `post-tool` verifies the signature and binds `action_id`, tool, and expected input before performing any independent read.
@@ -95,10 +97,10 @@ When a prediction is present, signed `task_type` and `confidence` values drive e
 - A signed prediction proves what was expected before the tool call, not that the tool received those bytes. The host must bind the pre-tool and post-tool calls to the same `action_id` and actual argument object.
 - HMAC signatures require host custody of `AGENT_PROOF_KEY`. If the agent can read or replace the key, the binding provides no security.
 - Prediction IDs are deterministic for their signed payload. The stateless CLI does not prevent replay; a host that needs one-use actions must track consumed prediction IDs.
-- The SDK's `McpReader` is a generic stdio adapter; it passes object targets as arguments and wraps batch targets under `targets`. Servers requiring different argument names need an explicit host adapter.
-- Automatic pairing is name/schema based and can find the wrong semantic inverse even when it is not ambiguous. Use declared inverses for effects that matter.
+- The SDK's `McpReader` is a generic stdio adapter. Schema-derived target or batch wrappers are passed as arguments; unconstrained declared reads retain the legacy direct object or `targets` mapping. Servers requiring semantic argument renaming need an explicit host adapter.
+- Automatic pairing is conservative name/schema matching, not a universal inverse claim. A declared inverse remains the strongest pairing contract, and a read can still observe only what that tool exposes.
 - A matching read proves only what that tool observes. Eventual consistency, authorization, retention, redaction, and side effects outside the read result remain outside the verdict.
-- A `send_email` result can be verified as accepted or stored only if a declared read observes that exact state and the write declares `observable: true` (MCP `x-observable: true`). No generic inverse proves recipient delivery.
+- A `send_email` result can be verified as accepted or stored only if a declared read observes that exact state and the write declares `observable: true` (MCP `x-observable: true`). No generic inverse proves recipient delivery; automatic send pairing is disabled.
 - `not_found` is treated as conclusive absence. Hosts must map that error only when the read actually distinguishes absence from access failure or other errors.
 - Read retries happen only after `timeout`, with the configured bounded count and delay. They cannot detect a timeout's unknown side effect on a read, but no write is retried.
 - Exact verification does not infer field names, normalize values, or resolve aliases. It compares JSON values at declared `target` and `fields` paths.
